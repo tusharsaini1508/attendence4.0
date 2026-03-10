@@ -1,0 +1,8 @@
+# Added by GitGuard
+.venv/
+
+# Added by GitGuard
+__pycache__/
+
+# Secrets
+.env

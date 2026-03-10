@@ -420,7 +420,26 @@ app.jinja_env.globals["csrf_input"] = csrf_input
 
 def init_db() -> None:
     with app.app_context():
-        db.create_all()
+        try:
+            db.create_all()
+        except SQLAlchemyError as exc:
+            if _is_duplicate_schema_error(exc):
+                app.logger.warning(
+                    "create_all() hit a duplicate schema object (likely stale types from a previous "
+                    "partial migration). Retrying table creation individually. Original error: %s",
+                    exc,
+                )
+                db.session.rollback()
+                for table in db.metadata.sorted_tables:
+                    try:
+                        table.create(db.engine, checkfirst=True)
+                    except SQLAlchemyError as table_exc:
+                        if _is_duplicate_schema_error(table_exc):
+                            app.logger.info("Table %s already exists, skipping.", table.name)
+                        else:
+                            raise
+            else:
+                raise
         _run_legacy_migrations()
         _ensure_defaults()
 
@@ -1213,6 +1232,13 @@ def login_required(fn):
             return redirect(url_for("login"))
         user = current_user()
         if not user:
+            stale_uid = session.get("user_id")
+            app.logger.warning(
+                "login_required: user_id=%s not found in database. "
+                "This usually means the database was reset (ephemeral SQLite on serverless). "
+                "Set DATABASE_URL to a persistent Postgres database.",
+                stale_uid,
+            )
             session.clear()
             flash("Session expired. Please login again.", "warning")
             return redirect(url_for("login"))
@@ -3446,6 +3472,16 @@ def export_attendance():
     return response
 
 
+# ── Startup diagnostic: log the resolved DATABASE_URL (password masked) ──
+_startup_url = _database_url()
+_masked = _startup_url
+if "@" in _startup_url:
+    _pre, _post = _startup_url.split("@", 1)
+    _scheme_user = _pre.rsplit(":", 1)[0]  # scheme://user
+    _masked = f"{_scheme_user}:***@{_post}"
+app.logger.info("DATABASE_URL resolved to: %s", _masked)
+del _startup_url, _masked
+
 try:
     init_db()
 except Exception as startup_exc:
@@ -3453,6 +3489,29 @@ except Exception as startup_exc:
     app.logger.exception(
         "Startup initialization failed. Service is running in degraded mode until fixed."
     )
+
+
+@app.route("/health")
+def health_check():
+    """Diagnostic endpoint — no auth required."""
+    info = {"status": "ok", "startup_error": STARTUP_ERROR_MESSAGE or None}
+    url = _database_url()
+    if "@" in url:
+        pre, post = url.split("@", 1)
+        scheme_user = pre.rsplit(":", 1)[0]
+        info["db_url"] = f"{scheme_user}:***@{post}"
+    else:
+        info["db_url"] = url[:60]
+    try:
+        db.session.execute(text("SELECT 1"))
+        info["db_reachable"] = True
+    except Exception as exc:
+        info["db_reachable"] = False
+        info["db_error"] = str(exc)[:300]
+    if STARTUP_ERROR_MESSAGE:
+        info["status"] = "degraded"
+    return info, 200 if info["status"] == "ok" else 503
+
 
 if __name__ == "__main__":
     app.run(
